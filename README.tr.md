@@ -80,6 +80,18 @@ Kişinin okuduğu yazılar (kurulum, anahtar kaydetme) bilgisayarın dili Türk�
 Türkçe çıkar. Ajanın okuduğu yazılar İngilizcedir. Seçmek için
 `KEYCOURIER_LANG=tr` ya da `KEYCOURIER_LANG=en`.
 
+## Güncelleme
+
+```sh
+pipx install --force git+https://github.com/atahan150/keycourier
+anahtarla --kur
+```
+
+İkinci komut önemli: paketi güncellemek ajanların okuduğu kuralı ve beceriyi
+güncellemez, `--kur` onları tazeler (zaten yapılmış ayarlar korunur). Kurulu
+sürümü `anahtarla --surum` gösterir. Yeni sürümlerden haberdar olmak için
+GitHub'da **Watch → Custom → Releases** seçin.
+
 ## Ajanlara tanıtmak
 
 Ajan aracın varlığını bilmezse `.env` dosyalarını açmaya devam eder. Tek komut:
@@ -121,7 +133,7 @@ internete çıkarken aradaki bir aracının anahtarı eklediği araçlara bakın
 
 Tüm Türkçe seçenekler: `--liste`, `--ez`, `--bildir`, `--bildirimler`,
 `--kaydet` (`--dosya`, `--uzerine-yaz` ile), `--kur` (`--evet`,
-`--kaldir` ile). `anahtarla-kaydet` komutu da
+`--kaldir` ile), `--surum`. `anahtarla-kaydet` komutu da
 `keycourier-save` ile aynıdır.
 
 ## Lisans

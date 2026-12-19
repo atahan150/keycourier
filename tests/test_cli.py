@@ -2,6 +2,7 @@
 the project, and only fake values, so a real vault or log is never touched."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -671,6 +672,14 @@ class Setup(Base):
         self.run_tool("--setup", "--yes", env_extra=self.henv)
         self.assertEqual(self.read(".agents", "AGENTS.md").count("keycourier:start"), 1)
         self.assertTrue(os.path.islink(os.path.join(self.home, ".codex", "AGENTS.md")))
+
+    def test_version(self):
+        with open(os.path.join(os.path.dirname(SRC), "pyproject.toml"), encoding="utf-8") as f:
+            version = re.search(r'(?m)^version = "([^"]+)"', f.read()).group(1)
+        for flag in ("--version", "--surum", "--sürüm"):
+            code, out, _ = self.run_tool(flag)
+            self.assertEqual(code, 0)
+            self.assertEqual(out.strip(), "keycourier " + version)
 
     def test_repo_skill_matches_packaged_skill(self):
         root = os.path.dirname(SRC)

@@ -74,11 +74,16 @@ AUTOMATIC SEARCH (when no -f/-k is given)
   From the working directory up to the git root (or the home folder): .env,
   .env.local and .secrets/*.env. A nearer file overrides a farther one.
 
+UPDATING
+  keycourier --version      shows the installed version
+  After updating the package, run `keycourier --setup` again: it refreshes the
+  rule and the skill your agents read (settings already in place are kept).
+
 TURKISH
   `anahtarla` is the same command under its Turkish name, and
   `anahtarla-kaydet` is the same as `keycourier-save`. Turkish option names
   work too: --liste, --ez, --bildir, --bildirimler, --kaydet (with --dosya,
-  --uzerine-yaz), --kur (with --evet, --kaldir). Messages meant for a person (setup, saving a key) are in
+  --uzerine-yaz), --kur (with --evet, --kaldir), --surum. Messages meant for a person (setup, saving a key) are in
   Turkish when the computer's language is Turkish; set KEYCOURIER_LANG=en or
   =tr to choose.
 """
@@ -746,6 +751,10 @@ def main(argv=None):
             listing = True
         elif a in ("-h", "--help"):
             print(__doc__)
+            return 0
+        elif a in ("--version", "--surum", "--sürüm"):
+            from keycourier import __version__
+            print("keycourier " + __version__)
             return 0
         else:
             return error("unknown option %s (put -- before the command; help: keycourier -h)" % a)

@@ -87,6 +87,18 @@ or set `KEYCOURIER_LOG`).
 
 Full reference: `keycourier -h`.
 
+## Updating
+
+```sh
+pipx install --force git+https://github.com/atahan150/keycourier
+keycourier --setup
+```
+
+The second command matters: updating the package does not update the rule and
+the skill your agents read, `--setup` refreshes them (settings already in place
+are kept). `keycourier --version` shows what is installed. To hear about new
+versions, use **Watch → Custom → Releases** on GitHub.
+
 ## Telling your agents
 
 Your agent has to know the tool exists, otherwise it keeps opening `.env` files.
@@ -146,7 +158,7 @@ The tool started life in Turkish as `anahtarla` ("give the key"). That name is
 installed too and is the same command, `anahtarla-kaydet` is the same as
 `keycourier-save`, and the Turkish option names work: `--liste`, `--ez`,
 `--bildir`, `--bildirimler`, `--kaydet` (with `--dosya`, `--uzerine-yaz`),
-`--kur` (with `--evet`, `--kaldir`).
+`--kur` (with `--evet`, `--kaldir`), `--surum`.
 
 Messages meant for a person (setup, saving a key) are shown in Turkish when the
 computer's language is Turkish. Messages meant for the agent stay in English.

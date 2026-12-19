@@ -36,11 +36,9 @@ through `keycourier`. Example files that hold no real values (`.env.example`,
   (`printenv`, `echo $KEY`, `base64`, writing to a file...). Pass it to the
   program that needs it, nothing else.
 - Never ask the owner to paste a key into the chat. To store a new key, ask the
-  owner to copy it and run `keycourier --save SERVICE NAME "what it is for"`
-  themselves (it reads the clipboard), or
-  `keycourier --save --file path/to/.env NAME` to add it to a project file.
-  If it says the name already has a different value, tell the owner; do not
-  add `--overwrite` yourself.
+  owner to copy it and run the save command themselves (it reads the clipboard;
+  see "Saving a new key" below). If it says the name already has a different
+  value, tell the owner; do not add `--overwrite` yourself.
 - If a name or file is missing, read the error: it lists the names that exist
   and suggests close matches. Try that once.
 - If it still does not work, report it before asking the owner (never include a
@@ -50,5 +48,26 @@ through `keycourier`. Example files that hold no real values (`.env.example`,
   ```
   Then continue with other work if you can, or tell the owner in plain words
   what you need.
+
+## Saving a new key: project file or shared vault?
+
+Decide before giving the owner a command:
+
+- **Used only by this project** (the project's own API account, database
+  password, webhook secret...): save it in the project. First look at where the
+  project already keeps its keys (`keycourier --list` in the project) and use
+  that same file; if it has none yet, use `.env` in the project root:
+  ```sh
+  keycourier --save --file path/to/project/.env NAME "what it is for"
+  ```
+- **Used across many projects** (a personal search, AI or cloud account the
+  owner uses everywhere): save it in the shared vault. Check the existing
+  service names first (`keycourier -k`) and reuse one instead of making a
+  near-duplicate:
+  ```sh
+  keycourier --save SERVICE NAME "what it is for"
+  ```
+- **Not clear which?** Do not guess. Ask the owner: "Is this key only for this
+  project, or will you use it in other projects too?"
 
 Full reference: `keycourier -h`.
