@@ -1,0 +1,494 @@
+"""End-to-end tests. Every test uses a throwaway folder for the vault, the log and
+the project, and only fake values, so a real vault or log is never touched."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+FAKE = "sk-test-0123456789abcdefghij"
+FAKE2 = "other-fake-value-9876543210"
+
+
+def printer(name):
+    """A child command that prints the variable NAME (or <unset>)."""
+    return [sys.executable, "-c",
+            "import os,sys; print('value=' + os.environ.get(%r, '<unset>')); "
+            "print('err=' + os.environ.get(%r, '<unset>'), file=sys.stderr)" % (name, name)]
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = self._tmp.name
+        self.vault = os.path.join(root, "vault")
+        self.logpath = os.path.join(root, "log", "keycourier.log")
+        self.project = os.path.join(root, "project")
+        os.makedirs(self.vault)
+        os.makedirs(os.path.join(self.project, ".git"))
+
+    def write(self, rel, text):
+        path = os.path.join(self.project, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        return path
+
+    def run_tool(self, *args, stdin=None, env_extra=None):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("ANAHTARLA", "KEYCOURIER"))
+               and k not in ("API_KEY", "TOKEN", "OTHER")}
+        env.update(KEYCOURIER_VAULT=self.vault, KEYCOURIER_LOG=self.logpath,
+                   PYTHONPATH=SRC, PYTHONIOENCODING="utf-8",
+                   KEYCOURIER_NO_NOTIFY="1", KEYCOURIER_LANG="en")
+        env.update(env_extra or {})
+        p = subprocess.run([sys.executable, "-m", "keycourier"] + list(args),
+                           cwd=self.project, env=env, input=stdin if stdin is not None else "",
+                           capture_output=True, text=True, encoding="utf-8", timeout=60)
+        return p.returncode, p.stdout, p.stderr
+
+    def read_log(self):
+        if not os.path.exists(self.logpath):
+            return ""
+        with open(self.logpath, encoding="utf-8") as f:
+            return f.read()
+
+
+class GivesAndMasks(Base):
+    def test_value_reaches_program_and_is_masked(self):
+        f = self.write("keys.env", "API_KEY=%s\n" % FAKE)
+        code, out, err = self.run_tool("-f", f, "-a", "API_KEY", "--", *printer("API_KEY"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("value=***API_KEY***", out)
+        self.assertIn("err=***API_KEY***", err)
+        self.assertNotIn(FAKE, out + err)
+
+    def test_only_named_key_is_given(self):
+        f = self.write("keys.env", "API_KEY=%s\nOTHER=%s\n" % (FAKE, FAKE2))
+        code, out, _ = self.run_tool("-f", f, "-a", "API_KEY", "--", *printer("OTHER"))
+        self.assertEqual(code, 0)
+        self.assertIn("value=<unset>", out)
+
+    def test_target_name_mapping(self):
+        f = self.write("keys.env", "API_KEY=%s\n" % FAKE)
+        code, out, _ = self.run_tool("-f", f, "-a", "TOKEN=API_KEY", "--", *printer("TOKEN"))
+        self.assertEqual(code, 0)
+        self.assertIn("value=***TOKEN***", out)
+
+    def test_quotes_and_inline_comment(self):
+        f = self.write("keys.env", 'API_KEY="%s"\nexport OTHER=%s # note\n' % (FAKE, FAKE2))
+        _, out, _ = self.run_tool("-f", f, "--", *printer("OTHER"))
+        self.assertIn("value=***OTHER***", out)
+        self.assertNotIn(FAKE2, out)
+
+    def test_exit_code_passes_through(self):
+        f = self.write("keys.env", "API_KEY=%s\n" % FAKE)
+        code, _, _ = self.run_tool("-f", f, "--", sys.executable, "-c", "raise SystemExit(7)")
+        self.assertEqual(code, 7)
+
+    def test_existing_env_kept_unless_override(self):
+        f = self.write("keys.env", "API_KEY=%s\n" % FAKE)
+        _, out, _ = self.run_tool("-f", f, "--", *printer("API_KEY"),
+                                  env_extra={"API_KEY": "from-environment"})
+        self.assertIn("value=from-environment", out)
+        _, out, _ = self.run_tool("-f", f, "--override", "--", *printer("API_KEY"),
+                                  env_extra={"API_KEY": "from-environment"})
+        self.assertIn("value=***API_KEY***", out)
+
+    def test_single_value_file(self):
+        f = self.write("openrouter.key", FAKE + "\n")
+        _, out, _ = self.run_tool("-f", f, "--", *printer("OPENROUTER_KEY"))
+        self.assertIn("value=***OPENROUTER_KEY***", out)
+        _, out, _ = self.run_tool("-f", f, "-a", "MY_KEY", "--", *printer("MY_KEY"))
+        self.assertIn("value=***MY_KEY***", out)
+
+    def test_encrypted_file_skipped(self):
+        path = os.path.join(self.project, "enc.env")
+        with open(path, "wb") as fh:
+            fh.write(b"U2FsdGVkX1+abcdefghijklmnop")
+        code, _, err = self.run_tool("-f", path, "--", *printer("API_KEY"))
+        self.assertNotEqual(code, 0)
+        self.assertIn("encrypted", err)
+
+    def test_command_not_found(self):
+        f = self.write("keys.env", "API_KEY=%s\n" % FAKE)
+        code, _, err = self.run_tool("-f", f, "--", "no-such-command-xyz")
+        self.assertEqual(code, 127)
+        self.assertIn("command not found", err)
+
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_windows_cmd_shim_by_bare_name(self):
+        # tools like npx and npm are .cmd files on Windows; they must be found by name
+        bindir = os.path.join(self._tmp.name, "bin")
+        os.makedirs(bindir)
+        with open(os.path.join(bindir, "fakeshim.cmd"), "w") as fh:
+            fh.write("@echo shim=%API_KEY%\r\n")
+        f = self.write("keys.env", "API_KEY=%s\n" % FAKE)
+        code, out, err = self.run_tool("-f", f, "--", "fakeshim",
+                                       env_extra={"PATH": bindir + os.pathsep + os.environ["PATH"]})
+        self.assertEqual(code, 0, err)
+        self.assertIn("shim=***API_KEY***", out)
+
+
+class Listing(Base):
+    def test_list_shows_names_not_values(self):
+        f = self.write("keys.env", "# used for the test api\n# old=%s\nAPI_KEY=%s\n" % (FAKE2, FAKE))
+        code, out, _ = self.run_tool("-f", f, "--list")
+        self.assertEqual(code, 0)
+        self.assertIn("API_KEY", out)
+        self.assertIn("used for the test api", out)
+        self.assertNotIn(FAKE, out)
+        self.assertNotIn(FAKE2, out)
+
+    def test_turkish_alias(self):
+        f = self.write("keys.env", "API_KEY=%s\n" % FAKE)
+        code, out, _ = self.run_tool("-f", f, "--liste")
+        self.assertEqual(code, 0)
+        self.assertIn("API_KEY", out)
+
+    def test_auto_find(self):
+        self.write(".env", "API_KEY=%s\n" % FAKE)
+        self.write(".secrets/extra.env", "OTHER=%s\n" % FAKE2)
+        code, out, _ = self.run_tool("--list")
+        self.assertEqual(code, 0)
+        self.assertIn("API_KEY", out)
+        self.assertIn("OTHER", out)
+        _, out, _ = self.run_tool("-s", "extra", "--", *printer("OTHER"))
+        self.assertIn("value=***OTHER***", out)
+
+
+class Vault(Base):
+    def make_service(self, name, text):
+        os.makedirs(os.path.join(self.vault, name))
+        with open(os.path.join(self.vault, name, "key.env"), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def test_service(self):
+        self.make_service("acmeproxy", "TOKEN=%s\n" % FAKE)
+        code, out, _ = self.run_tool("-k")
+        self.assertEqual(code, 0)
+        self.assertIn("acmeproxy", out)
+        _, out, _ = self.run_tool("-k", "acmeproxy", "-a", "TOKEN", "--", *printer("TOKEN"))
+        self.assertIn("value=***TOKEN***", out)
+
+    def test_service_suggestion(self):
+        self.make_service("acmeproxy", "TOKEN=%s\n" % FAKE)
+        self.make_service("mailer-demo", "TOKEN=%s\n" % FAKE)
+        code, _, err = self.run_tool("-k", "acmeprxy", "--list")
+        self.assertEqual(code, 2)
+        self.assertIn("Did you mean: acmeproxy", err)
+        _, _, err = self.run_tool("-k", "mailer", "--list")
+        self.assertIn("Did you mean: mailer-demo", err)
+
+    def test_save_from_stdin(self):
+        code, out, err = self.run_tool("--save", "demo", "API_KEY", "demo key", "--stdin",
+                                       stdin=FAKE + "\n")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(FAKE, out + err)
+        _, out, _ = self.run_tool("-k", "demo", "--list")
+        self.assertIn("API_KEY", out)
+        self.assertIn("demo key", out)
+        # saving again replaces the value instead of adding a second line
+        self.run_tool("--save", "demo", "API_KEY", "--stdin", stdin=FAKE2)
+        with open(os.path.join(self.vault, "demo", "key.env"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertEqual(text.count("API_KEY="), 1)
+        self.assertIn(FAKE2, text)
+
+
+class Log(Base):
+    def test_errors_are_logged(self):
+        f = self.write("keys.env", "API_KEY=%s\n" % FAKE)
+        code, _, err = self.run_tool("-f", f, "-a", "MISSING", "--", *printer("X"))
+        self.assertEqual(code, 2)
+        self.assertIn("Names in the files: API_KEY", err)
+        self.assertIn("ERROR", self.read_log())
+
+    def test_report_masks_long_tokens(self):
+        code, out, _ = self.run_tool("--report", "tried key", FAKE, "and it failed")
+        self.assertEqual(code, 0)
+        log = self.read_log()
+        self.assertIn("REPORT", log)
+        self.assertNotIn(FAKE, log)
+        _, out, _ = self.run_tool("--reports")
+        self.assertIn("tried key", out)
+
+
+class Fixes(Base):
+    def test_quoted_value_with_inline_comment(self):
+        f = self.write("keys.env", 'API_KEY="%s" # prod\r\nOTHER=\'%s\'\r\n' % (FAKE, FAKE2))
+        _, out, _ = self.run_tool("-f", f, "--", sys.executable, "-c",
+                                  "import os; print(os.environ['API_KEY'] == %r, os.environ['OTHER'] == %r)"
+                                  % (FAKE, FAKE2))
+        self.assertIn("True True", out)
+
+    def test_utf16_file_from_windows_powershell(self):
+        path = os.path.join(self.project, "u16.env")
+        with open(path, "wb") as fh:
+            fh.write(("API_KEY=%s\r\n" % FAKE).encode("utf-16"))
+        code, out, err = self.run_tool("-f", path, "--", *printer("API_KEY"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("value=***API_KEY***", out)
+
+    def test_overridden_value_not_shown_in_comments(self):
+        a = self.write("a.env", "API_KEY=oldsecret1\n# backup oldsecret1\n")
+        b = self.write("b.env", "API_KEY=newsecret2\n")
+        _, out, _ = self.run_tool("-f", a, "-f", b, "--list")
+        self.assertNotIn("oldsecret1", out)
+        self.assertIn("overridden by a later file", out)
+
+    def test_order_of_sources(self):
+        os.makedirs(os.path.join(self.vault, "svc"))
+        with open(os.path.join(self.vault, "svc", "key.env"), "w") as fh:
+            fh.write("API_KEY=from-vault-123456\n")
+        f = self.write("keys.env", "API_KEY=from-file-1234567\n")
+        check = [sys.executable, "-c", "import os; print(os.environ['API_KEY'][:9])"]
+        _, out, _ = self.run_tool("-f", f, "-k", "svc", "--", *check)
+        self.assertIn("from-vaul", out)
+        _, out, _ = self.run_tool("-k", "svc", "-f", f, "--", *check)
+        self.assertIn("from-file", out)
+
+    def test_empty_service_is_an_error_not_a_fallback(self):
+        os.makedirs(os.path.join(self.vault, "empty"))
+        self.write(".env", "API_KEY=%s\n" % FAKE)
+        code, _, err = self.run_tool("-k", "empty", "--", *printer("API_KEY"))
+        self.assertEqual(code, 2)
+        self.assertIn("empty", err)
+
+    def test_closed_pipe_does_not_crash(self):
+        f = self.write("keys.env", "API_KEY=%s\n" % FAKE)
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("ANAHTARLA", "KEYCOURIER"))}
+        env.update(KEYCOURIER_VAULT=self.vault, KEYCOURIER_LOG=self.logpath, PYTHONPATH=SRC,
+                   KEYCOURIER_NO_NOTIFY="1")
+        tool = subprocess.Popen([sys.executable, "-m", "keycourier", "-f", f, "--", sys.executable,
+                                 "-c", "[print(i) for i in range(200000)]"],
+                                cwd=self.project, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+        tool.stdout.readline()
+        tool.stdout.close()
+        _, err = tool.communicate(timeout=60)
+        self.assertNotIn(b"Traceback", err)
+
+    def test_turkish_aliases_and_env_names(self):
+        f = self.write("keys.env", "API_KEY=%s\n" % FAKE)
+        _, out, _ = self.run_tool("-f", f, "--ez", "--", *printer("API_KEY"),
+                                  env_extra={"API_KEY": "from-environment"})
+        self.assertIn("value=***API_KEY***", out)
+        code, _, _ = self.run_tool("--bildir", "alias report",
+                                   env_extra={"KEYCOURIER_LOG": "", "ANAHTARLA_GUNLUK": self.logpath})
+        self.assertEqual(code, 0)
+        _, out, _ = self.run_tool("--bildirimler", "1")
+        self.assertIn("alias report", out)
+        code, _, _ = self.run_tool("--kaydet", "x", "API_KEY", "--stdin", stdin=FAKE,
+                                   env_extra={"KEYCOURIER_VAULT": "", "ANAHTARLA_KASA": self.vault})
+        self.assertEqual(code, 0)
+        self.assertTrue(os.path.isfile(os.path.join(self.vault, "x", "key.env")))
+
+    def test_turkish_messages_for_people(self):
+        code, out, _ = self.run_tool("--save", "p", "API_KEY", "--stdin", stdin=FAKE,
+                                     env_extra={"KEYCOURIER_LANG": "", "LC_ALL": "", "LANGUAGE": "",
+                                                "LC_MESSAGES": "", "LANG": "tr_TR.UTF-8"})
+        self.assertEqual(code, 0)
+        self.assertIn("kaydedildi", out)
+        _, out, _ = self.run_tool("--save", "p", "API_KEY", "--stdin", stdin=FAKE,
+                                  env_extra={"KEYCOURIER_LANG": "en", "LANG": "tr_TR.UTF-8"})
+        self.assertIn("saved:", out)
+        _, _, err = self.run_tool("--kaydet", "p", stdin=FAKE, env_extra={"KEYCOURIER_LANG": "tr"})
+        self.assertIn("kullanım", err)
+        base = {"KEYCOURIER_LANG": "", "LC_MESSAGES": "", "LANGUAGE": ""}
+        for extra, turkish in (({"LC_ALL": "C", "LANG": "tr_TR.UTF-8"}, False),
+                               ({"LC_ALL": "", "LANG": "en_US.UTF-8", "LANGUAGE": "tr:en"}, True),
+                               ({"LC_ALL": "", "LANG": "tr_TR.UTF-8", "LANGUAGE": "en"}, False)):
+            _, out, _ = self.run_tool("--save", "p", "API_KEY", "--stdin", stdin=FAKE,
+                                      env_extra=dict(base, **extra))
+            self.assertIn("kaydedildi" if turkish else "saved:", out, extra)
+        self.assertNotIn(FAKE, out + err)
+
+    @unittest.skipIf(os.name == "nt", "the Windows default lives in LOCALAPPDATA")
+    def test_original_vault_and_log_still_used(self):
+        home = os.path.join(self._tmp.name, "oldhome")
+        old_vault = os.path.join(home, ".config", "anahtarlar", "svc")
+        os.makedirs(old_vault)
+        with open(os.path.join(old_vault, "anahtar.env"), "w", encoding="utf-8") as f:
+            f.write("API_KEY=%s\n" % FAKE)
+        old_log = os.path.join(home, ".local", "share", "anahtarla.log")
+        os.makedirs(os.path.dirname(old_log))
+        with open(old_log, "w", encoding="utf-8") as f:
+            f.write("2020-01-01 00:00:00\tHATA\t/x\told entry\n")
+        env = {"HOME": home, "KEYCOURIER_VAULT": "", "KEYCOURIER_LOG": ""}
+        _, out, _ = self.run_tool("-k", "svc", "-a", "API_KEY", "--", *printer("API_KEY"),
+                                  env_extra=env)
+        self.assertIn("value=***API_KEY***", out)
+        self.run_tool("--report", "goes to the old log", env_extra=env)
+        with open(old_log, encoding="utf-8") as f:
+            self.assertIn("goes to the old log", f.read())
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions only")
+    def test_saved_key_is_private(self):
+        self.run_tool("--save", "p", "API_KEY", "--stdin", stdin=FAKE)
+        mode = os.stat(os.path.join(self.vault, "p", "key.env")).st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+        self.assertEqual(os.stat(os.path.join(self.vault, "p")).st_mode & 0o777, 0o700)
+
+
+class Setup(Base):
+    def setUp(self):
+        super().setUp()
+        self.home = os.path.join(self._tmp.name, "home")
+        os.makedirs(os.path.join(self.home, ".claude"))
+        os.makedirs(os.path.join(self.home, ".codex"))
+        self.settings = os.path.join(self.home, ".claude", "settings.json")
+        with open(self.settings, "w", encoding="utf-8") as f:
+            json.dump({"model": "x", "permissions": {"deny": ["Read(**/.env)", "Bash(rm:*)"]}}, f)
+        with open(os.path.join(self.home, ".codex", "AGENTS.md"), "w", encoding="utf-8") as f:
+            f.write("# My rules\n- be nice\n")
+        self.henv = {"HOME": self.home, "USERPROFILE": self.home,
+                     "APPDATA": os.path.join(self.home, "AppData"),
+                     "KEYCOURIER_VAULT": os.path.join(self.home, ".config", "keycourier", "vault")}
+
+    def read(self, *parts):
+        with open(os.path.join(self.home, *parts), encoding="utf-8") as f:
+            return f.read()
+
+    def test_needs_consent(self):
+        code, out, _ = self.run_tool("--setup", env_extra=self.henv)
+        self.assertEqual(code, 1)
+        self.assertIn("Nothing changed", out)
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".claude", "CLAUDE.md")))
+
+    def test_setup_and_remove(self):
+        code, out, err = self.run_tool("--setup", "--yes", env_extra=self.henv)
+        self.assertEqual(code, 0, err)
+        self.assertIn("keycourier:start", self.read(".claude", "CLAUDE.md"))
+        codex = self.read(".codex", "AGENTS.md")
+        self.assertIn("- be nice", codex)
+        self.assertIn("keycourier:start", codex)
+        self.assertIn("name: keycourier", self.read(".agents", "skills", "keycourier", "SKILL.md"))
+        self.assertIn("name: keycourier", self.read(".claude", "skills", "keycourier", "SKILL.md"))
+        deny = json.loads(self.read(".claude", "settings.json"))["permissions"]["deny"]
+        self.assertEqual(deny.count("Read(**/.env)"), 1)
+        self.assertIn("Read(**/.secrets/**)", deny)
+        self.assertIn("Read(**/.env.local)", deny)
+        self.assertFalse(any("example" in r or r == "Read(**/.env.*)" for r in deny))
+        self.assertIn("Read(~/.config/keycourier/vault/**)", deny)
+        self.assertTrue(any(n.startswith("settings.json.keycourier-backup")
+                            for n in os.listdir(os.path.join(self.home, ".claude"))))
+        # running again does not duplicate anything
+        self.run_tool("--kur", "--yes", env_extra=self.henv)
+        self.assertEqual(self.read(".codex", "AGENTS.md").count("keycourier:start"), 1)
+        code, _, err = self.run_tool("--setup", "--remove", "--yes", env_extra=self.henv)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.read(".codex", "AGENTS.md").strip(), "# My rules\n- be nice")
+        self.assertNotIn("keycourier", self.read(".claude", "CLAUDE.md"))
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".agents", "skills", "keycourier")))
+        data = json.loads(self.read(".claude", "settings.json"))
+        # the user's own rules stay, including the one that existed before setup
+        self.assertEqual(data["permissions"]["deny"], ["Read(**/.env)", "Bash(rm:*)"])
+        self.assertEqual(data["model"], "x")
+
+    def test_settings_with_comments_left_alone(self):
+        with open(self.settings, "w", encoding="utf-8") as f:
+            f.write('{ // my comment\n "model": "x" }')
+        code, out, _ = self.run_tool("--setup", "--yes", env_extra=self.henv)
+        self.assertEqual(code, 0)
+        self.assertIn("left alone", out)
+        self.assertIn("// my comment", self.read(".claude", "settings.json"))
+
+    def write_home(self, rel, data, binary=False):
+        path = os.path.join(self.home, *rel.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data if binary else data.encode("utf-8"))
+        return path
+
+    def test_broken_marker_file_is_not_touched(self):
+        text = "# mine\n<!-- keycourier:start -->\nmy own rules\n" + "line\n" * 50
+        self.write_home(".codex/AGENTS.md", text)
+        for _ in range(2):
+            code, out, _ = self.run_tool("--setup", "--yes", env_extra=self.henv)
+            self.assertEqual(code, 0)
+        self.assertIn("broken", out)
+        self.assertEqual(self.read(".codex", "AGENTS.md"), text)
+        self.run_tool("--setup", "--remove", "--yes", env_extra=self.henv)
+        self.assertEqual(self.read(".codex", "AGENTS.md"), text)
+
+    def test_odd_settings_are_left_alone_and_nothing_half_written(self):
+        for odd in ('{"permissions": null}', '{"permissions": {"deny": null}}',
+                    '{"permissions": {"deny": "Read(x)"}}', '[]'):
+            self.write_home(".claude/settings.json", odd)
+            code, out, err = self.run_tool("--setup", "--yes", env_extra=self.henv)
+            self.assertEqual(code, 0, err)
+            self.assertIn("left alone", out)
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(self.read(".claude", "settings.json"), odd)
+
+    def test_settings_with_bom(self):
+        self.write_home(".claude/settings.json", b'\xef\xbb\xbf{"model": "x"}', binary=True)
+        code, _, err = self.run_tool("--setup", "--yes", env_extra=self.henv)
+        self.assertEqual(code, 0, err)
+        data = json.loads(self.read(".claude", "settings.json"))
+        self.assertEqual(data["model"], "x")
+        self.assertIn("Read(**/.env)", data["permissions"]["deny"])
+
+    def test_crlf_rule_file_keeps_crlf(self):
+        self.write_home(".codex/AGENTS.md", "# mine\r\n- rule\r\n")
+        self.run_tool("--setup", "--yes", env_extra=self.henv)
+        with open(os.path.join(self.home, ".codex", "AGENTS.md"), "rb") as f:
+            raw = f.read()
+        self.assertIn(b"keycourier:start", raw)
+        self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
+        self.run_tool("--setup", "--remove", "--yes", env_extra=self.henv)
+        with open(os.path.join(self.home, ".codex", "AGENTS.md"), "rb") as f:
+            self.assertEqual(f.read(), b"# mine\r\n- rule\r\n")
+
+    def test_foreign_skill_is_kept(self):
+        other = "---\nname: something-else\n---\nmine\n"
+        self.write_home(".agents/skills/keycourier/SKILL.md", other)
+        _, out, _ = self.run_tool("--setup", "--yes", env_extra=self.henv)
+        self.assertIn("different skill", out)
+        self.run_tool("--setup", "--remove", "--yes", env_extra=self.henv)
+        self.assertEqual(self.read(".agents", "skills", "keycourier", "SKILL.md"), other)
+
+    def test_nothing_to_remove(self):
+        code, out, _ = self.run_tool("--setup", "--remove", env_extra=self.henv)
+        self.assertEqual(code, 0)
+        self.assertIn("Nothing to remove", out)
+
+    def test_turkish_setup(self):
+        tr = dict(self.henv, KEYCOURIER_LANG="tr")
+        code, out, _ = self.run_tool("--kur", env_extra=tr)
+        self.assertEqual(code, 1)
+        self.assertIn("Hiçbir şey değişmedi", out)
+        code, out, _ = self.run_tool("--kur", "--evet", env_extra=tr)
+        self.assertEqual(code, 0)
+        self.assertIn("Tamam", out)
+        self.assertIn("keycourier:start", self.read(".claude", "CLAUDE.md"))
+        code, out, _ = self.run_tool("--kur", "--kaldır", "--evet", env_extra=tr)
+        self.assertEqual(code, 0)
+        self.assertIn("Kaldırıldı", out)
+        self.assertNotIn("keycourier", self.read(".claude", "CLAUDE.md"))
+
+    @unittest.skipIf(os.name == "nt", "symlinks")
+    def test_shared_rule_file_written_once(self):
+        shared = self.write_home(".agents/AGENTS.md", "# shared\n")
+        os.remove(os.path.join(self.home, ".codex", "AGENTS.md"))
+        os.symlink(shared, os.path.join(self.home, ".codex", "AGENTS.md"))
+        os.makedirs(os.path.join(self.home, ".gemini"))
+        os.symlink(shared, os.path.join(self.home, ".gemini", "GEMINI.md"))
+        self.run_tool("--setup", "--yes", env_extra=self.henv)
+        self.assertEqual(self.read(".agents", "AGENTS.md").count("keycourier:start"), 1)
+        self.assertTrue(os.path.islink(os.path.join(self.home, ".codex", "AGENTS.md")))
+
+    def test_repo_skill_matches_packaged_skill(self):
+        root = os.path.dirname(SRC)
+        with open(os.path.join(root, "skills", "keycourier", "SKILL.md"), encoding="utf-8") as a, \
+                open(os.path.join(SRC, "keycourier", "SKILL.md"), encoding="utf-8") as b:
+            self.assertEqual(a.read(), b.read())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "keycourier"
+version = "1.0.0"
+description = "Hand secrets to a program without the AI agent (or anyone) seeing them"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+
+[project.scripts]
+keycourier = "keycourier.cli:run"
+keycourier-save = "keycourier.cli:run_save"
+anahtarla = "keycourier.cli:run"
+anahtarla-kaydet = "keycourier.cli:run_save"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+keycourier = ["SKILL.md"]
