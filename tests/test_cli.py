@@ -2,6 +2,7 @@
 the project, and only fake values, so a real vault or log is never touched."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -191,9 +192,17 @@ class Vault(Base):
         _, out, _ = self.run_tool("-k", "demo", "--list")
         self.assertIn("API_KEY", out)
         self.assertIn("demo key", out)
-        # saving again replaces the value instead of adding a second line
-        self.run_tool("--save", "demo", "API_KEY", "--stdin", stdin=FAKE2)
-        with open(os.path.join(self.vault, "demo", "key.env"), encoding="utf-8") as f:
+        # saving a different value again is refused until --overwrite is given
+        path = os.path.join(self.vault, "demo", "key.env")
+        code, out, err = self.run_tool("--save", "demo", "API_KEY", "--stdin", stdin=FAKE2)
+        self.assertEqual(code, 3)
+        self.assertIn("--overwrite", err)
+        with open(path, encoding="utf-8") as f:
+            self.assertNotIn(FAKE2, f.read())
+        code, out, err = self.run_tool("--save", "demo", "API_KEY", "--stdin", "--overwrite",
+                                       stdin=FAKE2)
+        self.assertEqual(code, 0, err)
+        with open(path, encoding="utf-8") as f:
             text = f.read()
         self.assertEqual(text.count("API_KEY="), 1)
         self.assertIn(FAKE2, text)
@@ -289,21 +298,21 @@ class Fixes(Base):
         self.assertTrue(os.path.isfile(os.path.join(self.vault, "x", "key.env")))
 
     def test_turkish_messages_for_people(self):
-        code, out, _ = self.run_tool("--save", "p", "API_KEY", "--stdin", stdin=FAKE,
+        code, out, _ = self.run_tool("--save", "p0", "API_KEY", "--stdin", stdin=FAKE,
                                      env_extra={"KEYCOURIER_LANG": "", "LC_ALL": "", "LANGUAGE": "",
                                                 "LC_MESSAGES": "", "LANG": "tr_TR.UTF-8"})
         self.assertEqual(code, 0)
         self.assertIn("kaydedildi", out)
-        _, out, _ = self.run_tool("--save", "p", "API_KEY", "--stdin", stdin=FAKE,
+        _, out, _ = self.run_tool("--save", "p1", "API_KEY", "--stdin", stdin=FAKE,
                                   env_extra={"KEYCOURIER_LANG": "en", "LANG": "tr_TR.UTF-8"})
         self.assertIn("saved:", out)
         _, _, err = self.run_tool("--kaydet", "p", stdin=FAKE, env_extra={"KEYCOURIER_LANG": "tr"})
         self.assertIn("kullanım", err)
         base = {"KEYCOURIER_LANG": "", "LC_MESSAGES": "", "LANGUAGE": ""}
-        for extra, turkish in (({"LC_ALL": "C", "LANG": "tr_TR.UTF-8"}, False),
+        for n, (extra, turkish) in enumerate((({"LC_ALL": "C", "LANG": "tr_TR.UTF-8"}, False),
                                ({"LC_ALL": "", "LANG": "en_US.UTF-8", "LANGUAGE": "tr:en"}, True),
-                               ({"LC_ALL": "", "LANG": "tr_TR.UTF-8", "LANGUAGE": "en"}, False)):
-            _, out, _ = self.run_tool("--save", "p", "API_KEY", "--stdin", stdin=FAKE,
+                               ({"LC_ALL": "", "LANG": "tr_TR.UTF-8", "LANGUAGE": "en"}, False))):
+            _, out, _ = self.run_tool("--save", "q%d" % n, "API_KEY", "--stdin", stdin=FAKE,
                                       env_extra=dict(base, **extra))
             self.assertIn("kaydedildi" if turkish else "saved:", out, extra)
         self.assertNotIn(FAKE, out + err)
@@ -333,6 +342,186 @@ class Fixes(Base):
         mode = os.stat(os.path.join(self.vault, "p", "key.env")).st_mode & 0o777
         self.assertEqual(mode, 0o600)
         self.assertEqual(os.stat(os.path.join(self.vault, "p")).st_mode & 0o777, 0o700)
+
+
+def git(folder, *args):
+    subprocess.run(["git", "-C", folder] + list(args), check=True, capture_output=True)
+
+
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class SaveToFile(Base):
+    def setUp(self):
+        super().setUp()
+        self.repo = os.path.join(self._tmp.name, "repo")
+        os.makedirs(self.repo)
+        git(self.repo, "init", "-q")
+        self.env = os.path.join(self.repo, ".env")
+
+    def put(self, rel, text, newline="\n"):
+        path = os.path.join(self.repo, rel)
+        with open(path, "w", encoding="utf-8", newline=newline) as f:
+            f.write(text)
+        return path
+
+    def content(self):
+        with open(self.env, encoding="utf-8", newline="") as f:
+            return f.read()
+
+    def save(self, *extra, value=FAKE):
+        return self.run_tool("--save", "--file", self.env, "API_KEY", *extra, "--stdin",
+                             stdin=value)
+
+    def test_adds_to_ignored_file_and_keeps_other_lines(self):
+        self.put(".gitignore", ".env\n")
+        self.put(".env", "# project\r\nOTHER=1\r\n", newline="")
+        code, out, err = self.save("payments")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.content(),
+                         "# project\r\nOTHER=1\r\n# payments\r\nAPI_KEY=%s\r\n" % FAKE)
+        self.assertNotIn(FAKE, out + err)
+
+    def test_new_file_is_created(self):
+        self.put(".gitignore", ".env\n")
+        code, _, err = self.save()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.content(), "API_KEY=%s\n" % FAKE)
+
+    def test_warns_when_git_would_get_it_in_plain_text(self):
+        self.put(".env", "OTHER=1\n")
+        code, out, err = self.save()
+        self.assertEqual(code, 0, err)
+        self.assertIn("WARNING", out)
+        self.assertIn("not ignored by git", out)
+        self.assertEqual(self.content(), "OTHER=1\nAPI_KEY=%s\n" % FAKE)
+        git(self.repo, "add", ".env")
+        code, out, err = self.run_tool("--save", "--file", self.env, "SECOND", "--stdin",
+                                       stdin=FAKE2)
+        self.assertEqual(code, 0, err)
+        self.assertIn("tracked by git", out)
+        self.assertNotIn(FAKE, out + err + self.read_log())
+        self.assertNotIn(FAKE2, out + err + self.read_log())
+
+    def test_no_warning_when_ignored(self):
+        self.put(".gitignore", ".env\n")
+        _, out, _ = self.save()
+        self.assertNotIn("WARNING", out)
+
+    def test_transcrypt_style_filter_is_fine(self):
+        self.put(".gitattributes", ".env filter=crypt diff=crypt merge=crypt\n")
+        git(self.repo, "config", "filter.crypt.clean", "cat")
+        self.put(".env", "OTHER=1\n")
+        git(self.repo, "add", ".env")
+        code, out, err = self.save()
+        self.assertEqual(code, 0, err)
+        self.assertIn("filter: crypt", out)
+        self.assertNotIn("WARNING", out)
+        self.assertIn(FAKE, self.content())
+
+    def test_crypt_filter_not_set_up_warns(self):
+        # a fresh clone of a transcrypt repo before it is unlocked
+        self.put(".gitattributes", ".env filter=crypt diff=crypt merge=crypt\n")
+        code, out, err = self.save()
+        self.assertEqual(code, 0, err)
+        self.assertIn("WARNING", out)
+        self.assertIn("not set up", out)
+
+    def test_outside_git_relative_path_and_no_trailing_newline(self):
+        plain = os.path.join(self._tmp.name, "plain")
+        os.makedirs(plain)
+        with open(os.path.join(plain, "app.env"), "w", encoding="utf-8", newline="") as f:
+            f.write("A=1")
+        p = subprocess.run([sys.executable, "-m", "keycourier", "--save", "--file", "app.env",
+                            "API_KEY", "--stdin"], cwd=plain, input=FAKE, capture_output=True,
+                           text=True, encoding="utf-8",
+                           env=dict(os.environ, PYTHONPATH=SRC, KEYCOURIER_LANG="en",
+                                    PYTHONIOENCODING="utf-8",
+                                               KEYCOURIER_LOG=self.logpath,
+                                               KEYCOURIER_NO_NOTIFY="1"))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("WARNING", p.stdout)
+        with open(os.path.join(plain, "app.env"), encoding="utf-8", newline="") as f:
+            self.assertEqual(f.read(), "A=1\nAPI_KEY=%s\n" % FAKE)
+
+    def test_bom_mode_duplicates_and_note(self):
+        self.put(".gitignore", ".env\n")
+        with open(self.env, "w", encoding="utf-8-sig", newline="") as f:
+            f.write("API_KEY=a-first-value-123\nB=2\nAPI_KEY=a-second-value-456\n")
+        if os.name != "nt":
+            os.chmod(self.env, 0o640)
+        code, _, err = self.save("new note", "--overwrite")
+        self.assertEqual(code, 0, err)
+        with open(self.env, "rb") as f:
+            raw = f.read()
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertEqual(raw[3:].decode(), "# new note\nAPI_KEY=%s\nB=2\n" % FAKE)
+        if os.name != "nt":
+            self.assertEqual(os.stat(self.env).st_mode & 0o777, 0o640)
+        self.assertEqual([n for n in os.listdir(self.repo) if n.startswith(".keycourier")], [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions and symlinks")
+    def test_new_file_private_and_symlink_kept(self):
+        self.put(".gitignore", "*.env\n.env\n")
+        code, _, err = self.save()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(os.stat(self.env).st_mode & 0o777, 0o600)
+        link = os.path.join(self.repo, "link.env")
+        os.symlink(self.env, link)
+        code, _, err = self.run_tool("--save", "--file", link, "OTHER_KEY", "--stdin", stdin=FAKE2)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.islink(link))
+        self.assertIn("OTHER_KEY=%s" % FAKE2, self.content())
+
+    def test_bad_options_and_binary_file(self):
+        self.put(".gitignore", ".env\n")
+        code, _, err = self.run_tool("--save", "--file", self.env, "API_KEY", "--overwite",
+                                     "--stdin", stdin=FAKE)
+        self.assertEqual(code, 2)
+        self.assertFalse(os.path.exists(self.env))
+        code, _, err = self.run_tool("--save", "--file", "", "API_KEY", "--stdin", stdin=FAKE)
+        self.assertEqual(code, 2)
+        self.assertIn("--file needs a path", err)
+        with open(self.env, "wb") as f:
+            f.write(b"A=1\x00\n")
+        code, _, err = self.save()
+        self.assertEqual(code, 2)
+        with open(self.env, "rb") as f:
+            self.assertEqual(f.read(), b"A=1\x00\n")
+
+    def test_other_filter_is_not_taken_as_encryption(self):
+        self.put(".gitattributes", ".env filter=lfs\n")
+        code, out, err = self.save()
+        self.assertEqual(code, 0, err)
+        self.assertIn("WARNING", out)
+
+    def test_different_value_needs_overwrite(self):
+        self.put(".gitignore", ".env\n")
+        self.put(".env", "A=1\nexport API_KEY='%s' # old\nB=2\n" % FAKE)
+        code, out, err = self.save(value=FAKE)
+        self.assertEqual(code, 0, err)
+        self.assertIn("already has this value", out)
+        code, out, err = self.save(value=FAKE2)
+        self.assertEqual(code, 3)
+        self.assertRegex(err, r"now: 28 bytes, fingerprint [0-9a-f]{8}; new: 27 bytes, "
+                              r"fingerprint [0-9a-f]{8}")
+        self.assertNotIn(FAKE, out + err + self.read_log())
+        self.assertNotIn(FAKE2, out + err + self.read_log())
+        self.assertNotIn(FAKE2, self.content())
+        code, out, err = self.run_tool("--kaydet", "--dosya", self.env, "API_KEY",
+                                       "--uzerine-yaz", "--stdin", stdin=FAKE2)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.content(), "A=1\nexport API_KEY=%s\nB=2\n" % FAKE2)
+
+    def test_encrypted_or_sops_file_is_not_touched(self):
+        self.put(".gitignore", ".env\n")
+        for raw in (b"U2FsdGVkX1+abcdefghijklmnop\n", b"Salted__abcdefgh\n",
+                    b"\x00GITCRYPT\x00abc", "A=1\n".encode("utf-16"), b"A=\xff\xfe1\n",
+                    b"API=ENC[AES256_GCM,data:xx,type:str]\nsops_version=3.9.0\n"):
+            with open(self.env, "wb") as f:
+                f.write(raw)
+            code, _, err = self.save()
+            self.assertEqual(code, 2, (raw, err))
+            with open(self.env, "rb") as f:
+                self.assertEqual(f.read(), raw)
 
 
 class Setup(Base):

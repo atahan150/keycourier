@@ -37,7 +37,10 @@ through `keycourier`. Example files that hold no real values (`.env.example`,
   program that needs it, nothing else.
 - Never ask the owner to paste a key into the chat. To store a new key, ask the
   owner to copy it and run `keycourier --save SERVICE NAME "what it is for"`
-  themselves (it reads the clipboard).
+  themselves (it reads the clipboard), or
+  `keycourier --save --file path/to/.env NAME` to add it to a project file.
+  If it says the name already has a different value, tell the owner; do not
+  add `--overwrite` yourself.
 - If a name or file is missing, read the error: it lists the names that exist
   and suggests close matches. Try that once.
 - If it still does not work, report it before asking the owner (never include a

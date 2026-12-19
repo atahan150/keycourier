@@ -58,6 +58,21 @@ anahtarla -k openai -a OPENAI_API_KEY -- python betik.py
 Anahtar panodan okunur, sohbete yapıştırmanız ya da komut satırına yazmanız
 gerekmez.
 
+Anahtarı kasa yerine bir projenin kendi dosyasına eklemek için:
+
+```sh
+anahtarla --kaydet --dosya ~/proje/.env STRIPE_KEY "deneme hesabı"
+```
+
+Dosyadaki öteki satırlara dokunulmaz. Anahtar git'e açık metin olarak gidecekse
+(dosya git tarafından yok sayılmıyor ve transcrypt, git-crypt gibi bir filtreyle
+şifrelenmiyorsa) yine kaydedilir ama bir uyarı görürsünüz. Kilidi açılmamış
+(hâlâ şifreli) ya da sops ile yönetilen bir dosyaya yazmaz.
+
+Aynı adda farklı bir değer zaten varsa hiçbir şey değişmez. Eski ve yeni
+değerin uzunluğu ve kısa bir parmak izi gösterilir; böylece anahtarı görmeden
+ikisinin aynı olup olmadığını anlarsınız. Değiştirmek için `--uzerine-yaz`.
+
 Sorun bildirme: `anahtarla --bildir "ne denedim, ne oldu"`, kayıtları görmek
 için `anahtarla --bildirimler 30`.
 
@@ -105,7 +120,8 @@ internete çıkarken aradaki bir aracının anahtarı eklediği araçlara bakın
 (örneğin Infisical Agent Vault).
 
 Tüm Türkçe seçenekler: `--liste`, `--ez`, `--bildir`, `--bildirimler`,
-`--kaydet`, `--kur` (`--evet`, `--kaldir` ile). `anahtarla-kaydet` komutu da
+`--kaydet` (`--dosya`, `--uzerine-yaz` ile), `--kur` (`--evet`,
+`--kaldir` ile). `anahtarla-kaydet` komutu da
 `keycourier-save` ile aynıdır.
 
 ## Lisans

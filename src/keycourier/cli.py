@@ -33,6 +33,14 @@ SAVING A KEY
                Reads the key from the clipboard and stores it as NAME=value in
                <vault>/SERVICE/key.env. The value is never printed. Add --stdin
                to read it from standard input instead of the clipboard.
+  keycourier --save --file PATH NAME ["what it is for"]
+               The same, but adds the key to a project file (e.g. .env). Other
+               lines are left as they are. A warning is shown when the file
+               would reach git in plain text (not ignored by git and not
+               encrypted by a filter such as transcrypt or git-crypt). Refused
+               when the file is still encrypted or managed by sops.
+  If NAME already has a different value, nothing is changed: the old and new
+  lengths and fingerprints are shown. Add --overwrite to replace it.
 
 TELLING YOUR AI AGENTS
   keycourier --setup [--yes]
@@ -69,17 +77,19 @@ AUTOMATIC SEARCH (when no -f/-k is given)
 TURKISH
   `anahtarla` is the same command under its Turkish name, and
   `anahtarla-kaydet` is the same as `keycourier-save`. Turkish option names
-  work too: --liste, --ez, --bildir, --bildirimler, --kaydet, --kur (with
-  --evet, --kaldir). Messages meant for a person (setup, saving a key) are in
+  work too: --liste, --ez, --bildir, --bildirimler, --kaydet (with --dosya,
+  --uzerine-yaz), --kur (with --evet, --kaldir). Messages meant for a person (setup, saving a key) are in
   Turkish when the computer's language is Turkish; set KEYCOURIER_LANG=en or
   =tr to choose.
 """
 import difflib
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -327,6 +337,16 @@ def name_from_file(path):
     return name if re.match(r"^[A-Z_]", name) else "_" + name
 
 
+def parse_value(value):
+    """The value part of NAME=value: quotes and a trailing # comment removed."""
+    q = re.match(r"""^(["'])(.*?)\1\s*(?:#.*)?$""", value)
+    if q:
+        return q.group(2)
+    if " #" in value:
+        return value.split(" #", 1)[0].rstrip()
+    return value
+
+
 def read_file(path, single_name=None):
     """(values, comments, warning). values: {name: value}. Values are never printed."""
     try:
@@ -357,12 +377,7 @@ def read_file(path, single_name=None):
             others.append(line)
             continue
         name, value = m.group(1), m.group(2)
-        q = re.match(r"""^(["'])(.*?)\1\s*(?:#.*)?$""", value)
-        if q:
-            value = q.group(2)
-        elif " #" in value:
-            value = value.split(" #", 1)[0].rstrip()
-        values[name] = value
+        values[name] = parse_value(value)
     if not values:
         content = [s for s in others if s.strip()]
         if len(content) == 1:
@@ -441,24 +456,211 @@ def read_clipboard():
     return None
 
 
+def fingerprint(value):
+    """Length in bytes and a short hash: tells two values apart without revealing them."""
+    data = value.encode("utf-8")
+    return len(data), hashlib.sha256(data).hexdigest()[:8]
+
+
+def git_note(path):
+    """A line about how git will treat a project file that just received a key, or None."""
+    folder, base = os.path.dirname(path), "./" + os.path.basename(path)
+    git = shutil.which("git")
+    if not git:
+        return None
+
+    def run(*args):
+        try:
+            return subprocess.run([git, "-C", folder] + list(args), capture_output=True,
+                                  text=True, timeout=10,
+                                  env=dict(os.environ, LC_ALL="C", LANGUAGE=""))
+        except Exception:
+            return None
+
+    p = run("rev-parse", "--is-inside-work-tree")
+    if p is None or p.returncode != 0:
+        if p is not None and "not a git repository" in (p.stderr or "").lower():
+            return None
+        return t("WARNING: could not check with git whether this file is ignored or "
+                 "encrypted; make sure it does not reach git in plain text.",
+                 "UYARI: bu dosyanın git tarafından yok sayılıp sayılmadığı ya da "
+                 "şifrelenip şifrelenmediği denetlenemedi; git'e açık metin olarak "
+                 "gitmediğinden emin ol.")
+    if p.stdout.strip() != "true":
+        return None
+    p = run("check-ignore", "-q", "--", base)
+    if p is not None and p.returncode == 0:
+        return None
+    p = run("check-attr", "filter", "--", base)
+    flt = p.stdout.rsplit(":", 1)[-1].strip() if p is not None and p.returncode == 0 else ""
+    p = run("ls-files", "--error-unmatch", "--", base)
+    tracked = p is not None and p.returncode == 0
+    state = t("is tracked by git", "git tarafından izleniyor") if tracked else \
+        t("is not ignored by git", "git tarafından yok sayılmıyor")
+    if flt and flt not in ("unspecified", "unset", "set") and "crypt" in flt.lower():
+        ready = any((lambda q: q is not None and q.returncode == 0 and q.stdout.strip())(
+            run("config", "--get", "filter.%s.%s" % (flt, key))) for key in ("clean", "process"))
+        if ready:
+            return t("git encrypts it on commit (filter: %s)",
+                     "git'e gönderilirken şifreleniyor (filtre: %s)") % flt
+        return t("WARNING: this file %s and should be encrypted by the %s filter, but that "
+                 "filter is not set up in this copy of the repository (not unlocked?): "
+                 "a commit now would send the key in plain text. Unlock it first "
+                 "(e.g. transcrypt or git-crypt unlock).",
+                 "UYARI: bu dosya %s ve %s filtresiyle şifrelenmesi gerekiyor, ama bu "
+                 "filtre deponun bu kopyasında kurulu değil (kilidi açılmamış olabilir): "
+                 "şimdi commit'lersen anahtar açık metin olarak gider. Önce kilidi aç "
+                 "(örneğin transcrypt ya da git-crypt unlock).") % (state, flt)
+    return t("WARNING: this file %s and is not encrypted (no transcrypt or git-crypt filter): "
+             "the key goes to git in plain text when you commit it. Fine for a private "
+             "repository if that is what you want; if the repository is or may become "
+             "public, add the file to .gitignore or set up encryption.",
+             "UYARI: bu dosya %s ve şifrelenmiyor (transcrypt ya da git-crypt filtresi yok): "
+             "commit'lediğinde anahtar git'e açık metin olarak gider. Bilerek böyle "
+             "kullandığın gizli bir depoysa sorun değil; depo herkese açıksa ya da açılabilirse "
+             "dosyayı .gitignore'a ekle ya da şifreleme kur.") % state
+
+
+def write_key(path, name, value, note, overwrite, new_file_mode=0o600):
+    """Add or (with overwrite) replace NAME in path, leaving every other line as it is.
+    Returns (exit code, changed)."""
+    text, bom, newline, mode = "", False, "\n", new_file_mode
+    unchanged = t(" Nothing changed.", " Hiçbir şey değişmedi.")
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            raw = f.read()
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return error(t("%s is UTF-16; save it as UTF-8 first.",
+                           "%s UTF-16 biçiminde; önce UTF-8 olarak kaydet.") % path + unchanged), False
+        if raw.startswith(b"\x00GITCRYPT") or raw.lstrip()[:8] in (b"U2FsdGVk", b"Salted__"):
+            return error(t("%s is still encrypted (unlock it first, e.g. transcrypt or "
+                           "git-crypt unlock).",
+                           "%s hâlâ şifreli (önce kilidini aç, örneğin transcrypt ya da "
+                           "git-crypt unlock).") % path + unchanged), False
+        if b"ENC[AES256_GCM" in raw or re.search(rb"(?m)^\s*sops_", raw):
+            return error(t("%s is managed by sops; add the key with sops itself.",
+                           "%s sops ile şifrelenmiş; anahtarı sops ile ekle.") % path
+                         + unchanged), False
+        if b"\x00" in raw:
+            return error(t("%s is not a text file.", "%s bir metin dosyası değil.") % path
+                         + unchanged), False
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return error(t("%s is not UTF-8 text.", "%s UTF-8 metin değil.") % path
+                         + unchanged), False
+        bom = text.startswith("\ufeff")
+        text = text[1:] if bom else text
+        newline = "\r\n" if "\r\n" in text else "\n"
+        mode = os.stat(path).st_mode & 0o777
+    lines = text.replace("\r\n", "\n").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    hits = [i for i, line in enumerate(lines)
+            if (lambda m: m is not None and m.group(1) == name)(LINE.match(line))]
+    replaced = False
+    if hits:
+        old = parse_value(LINE.match(lines[hits[-1]]).group(2))
+        if old == value:
+            print(t("%s in %s already has this value.", "%s, %s içinde zaten bu değerde.")
+                  % (name, path) + unchanged)
+            return 0, False
+        if not overwrite:
+            (ol, of), (nl, nf) = fingerprint(old), fingerprint(value)
+            return error(t("%s already exists in %s with a different value "
+                           "(now: %d bytes, fingerprint %s; new: %d bytes, fingerprint %s).",
+                           "%s, %s içinde farklı bir değerle zaten var "
+                           "(şimdiki: %d bayt, parmak izi %s; yeni: %d bayt, parmak izi %s).")
+                         % (name, path, ol, of, nl, nf) + unchanged
+                         + t(" To replace it, run again with --overwrite.",
+                             " Değiştirmek için --uzerine-yaz ile tekrar çalıştır."), 3), False
+        first = lines[hits[0]]
+        prefix = re.match(r"^(\s*(?:export\s+)?)", first).group(1)
+        lines[hits[0]] = "%s%s=%s" % (prefix, name, value)
+        for i in reversed(hits[1:]):
+            del lines[i]
+        if note and ("# " + note) not in lines:
+            lines.insert(hits[0], "# " + note)
+        replaced = True
+    else:
+        if note and ("# " + note) not in lines:
+            lines.append("# " + note)
+        lines.append("%s=%s" % (name, value))
+    folder = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=".keycourier-", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8-sig" if bom else "utf-8", newline="") as f:
+            f.write(newline.join(lines) + newline)
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    print((t("replaced: %s (%s, %d characters)", "değiştirildi: %s (%s, %d karakter)") if replaced
+           else t("saved: %s (%s, %d characters)", "kaydedildi: %s (%s, %d karakter)"))
+          % (path, name, len(value)))
+    return 0, True
+
+
 def save(args):
-    use_stdin = "--stdin" in args
-    args = [a for a in args if a != "--stdin"]
-    if len(args) not in (2, 3):
-        return error(t('usage: keycourier --save SERVICE NAME ["what it is for"] [--stdin]',
-                       'kullanım: anahtarla --kaydet SERVİS AD ["ne işe yaradığı"] [--stdin]'))
-    service, name = args[0], args[1]
-    note = args[2] if len(args) == 3 else ""
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", service):
-        return error(t("service name may use letters, digits, dot, dash and underscore: %s",
-                       "servis adında yalnız İngilizce harf, rakam, nokta, tire ve alt çizgi olabilir: %s")
-                     % service)
+    use_stdin = overwrite = False
+    target, rest, i = None, [], 0
+    while i < len(args):
+        a = args[i]
+        if a == "--stdin":
+            use_stdin = True
+        elif a in ("--overwrite", "--uzerine-yaz", "--üzerine-yaz"):
+            overwrite = True
+        elif a in ("--file", "--dosya"):
+            if i + 1 >= len(args) or not args[i + 1].strip():
+                return error(t("--file needs a path", "--dosya bir dosya yolu ister"))
+            target = args[i + 1]
+            i += 1
+        elif a.startswith("-") and len(a) > 1:
+            return error(t("unknown option for --save: %s", "--kaydet için bilinmeyen seçenek: %s")
+                         % a)
+        else:
+            rest.append(a)
+        i += 1
+    wanted = (1, 2) if target is not None else (2, 3)
+    if len(rest) not in wanted:
+        return error(t('usage: keycourier --save SERVICE NAME ["what it is for"]  or  '
+                       'keycourier --save --file PATH NAME ["what it is for"]  '
+                       '[--stdin] [--overwrite]',
+                       'kullanım: anahtarla --kaydet SERVİS AD ["ne işe yaradığı"]  ya da  '
+                       'anahtarla --kaydet --dosya YOL AD ["ne işe yaradığı"]  '
+                       '[--stdin] [--uzerine-yaz]'))
+    if target is not None:
+        service, name = None, rest[0]
+        note = rest[1] if len(rest) == 2 else ""
+    else:
+        service, name = rest[0], rest[1]
+        note = rest[2] if len(rest) == 3 else ""
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", service):
+            return error(t("service name may use letters, digits, dot, dash and underscore: %s",
+                           "servis adında yalnız İngilizce harf, rakam, nokta, tire ve alt çizgi olabilir: %s")
+                         % service)
     if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
         return error(t("key name may use letters, digits and underscore: %s",
                        "anahtar adında yalnız İngilizce harf, rakam ve alt çizgi olabilir: %s")
                      % name)
     if "\n" in note or "\r" in note:
         return error(t("the description must be a single line", "açıklama tek satır olmalı"))
+    if target is not None:
+        # a symlink is followed, so the file it points to is updated and the link is kept
+        path = os.path.realpath(os.path.expanduser(target))
+        if os.path.isdir(path):
+            return error(t("%s is a folder; give the file, e.g. %s",
+                           "%s bir klasör; dosyayı ver, örneğin %s")
+                         % (path, os.path.join(path, ".env")))
+        if not os.path.isdir(os.path.dirname(path)):
+            return error(t("folder not found: %s", "klasör bulunamadı: %s") % os.path.dirname(path))
     raw = sys.stdin.read() if use_stdin else read_clipboard()
     if raw is None:
         return error(t("could not read the clipboard (Linux needs wl-paste, xclip or xsel); "
@@ -470,6 +672,12 @@ def save(args):
         return error(t("the clipboard is empty, copy the key first",
                        "pano boş, önce anahtarı kopyala") if not use_stdin else
                      t("nothing came on standard input", "standart girdiden bir şey gelmedi"))
+    if target is not None:
+        code, changed = write_key(path, name, value, note, overwrite)
+        note_line = git_note(path) if changed else None
+        if note_line:
+            print("  " + note_line)
+        return code
     folder = os.path.join(vault_dir(), service)
     os.makedirs(folder, mode=0o700, exist_ok=True)
     for d in (vault_dir(), folder):
@@ -482,21 +690,7 @@ def save(args):
         legacy = os.path.join(folder, "anahtar.env")
         if os.path.exists(legacy):
             path = legacy
-    lines = []
-    if os.path.exists(path):
-        with open(path, encoding="utf-8", errors="replace") as f:
-            lines = [l.rstrip("\n") for l in f if not re.match(r"^\s*(?:export\s+)?%s\s*=" % re.escape(name), l)]
-    if note and ("# " + note) not in lines:
-        lines.append("# " + note)
-    lines.append("%s=%s" % (name, value))
-    tmp = path + ".new"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(lines) + "\n")
-    os.replace(tmp, path)
-    print(t("saved: %s (%s, %d characters)", "kaydedildi: %s (%s, %d karakter)")
-          % (path, name, len(value)))
-    return 0
+    return write_key(path, name, value, note, overwrite)[0]
 
 
 def service_files(svc):

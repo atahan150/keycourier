@@ -60,6 +60,21 @@ keycourier -k openai -a OPENAI_API_KEY -- python script.py
 The value is read from the clipboard so it never has to be pasted into a chat
 or typed on a command line. Use `--stdin` to pipe it in instead.
 
+To add a key to a project's own file instead of the vault:
+
+```sh
+keycourier --save --file ~/project/.env STRIPE_KEY "test account"
+```
+
+Other lines in the file stay as they are. If the key would reach git in plain
+text (the file is not ignored by git and not encrypted on commit by a filter
+such as transcrypt or git-crypt), it is still saved but you get a warning. It
+refuses a file that is still locked (encrypted) or managed by sops.
+
+If the name already has a different value, nothing is changed. You see the old
+and new value's length and a short fingerprint, so you can tell whether they
+are the same key without seeing it. Add `--overwrite` to replace it.
+
 ### Problem reports
 
 ```sh
@@ -130,7 +145,8 @@ at telling an agent what went wrong.
 The tool started life in Turkish as `anahtarla` ("give the key"). That name is
 installed too and is the same command, `anahtarla-kaydet` is the same as
 `keycourier-save`, and the Turkish option names work: `--liste`, `--ez`,
-`--bildir`, `--bildirimler`, `--kaydet`, `--kur` (with `--evet`, `--kaldir`).
+`--bildir`, `--bildirimler`, `--kaydet` (with `--dosya`, `--uzerine-yaz`),
+`--kur` (with `--evet`, `--kaldir`).
 
 Messages meant for a person (setup, saving a key) are shown in Turkish when the
 computer's language is Turkish. Messages meant for the agent stay in English.
