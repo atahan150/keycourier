@@ -726,6 +726,39 @@ class SaveKeepsValue(Base):
         self.assertIn("2 line-break characters were removed", err)
         self.assertNotIn(FAKE, out + err)
 
+    def test_quote_inside_uses_double_quotes(self):
+        self.round_trip("it's #1")
+        with open(os.path.join(self.vault, "rt", "key.env"), encoding="utf-8") as f:
+            self.assertIn('API_KEY="it\'s #1"', f.read())
+        # the same value again changes nothing, a different one is refused
+        code, out, _ = self.run_tool("--save", "rt", "API_KEY", "--stdin", stdin="it's #1")
+        self.assertEqual(code, 0)
+        self.assertIn("already has this value", out)
+        code, _, _ = self.run_tool("--save", "rt", "API_KEY", "--stdin", stdin="it's #2")
+        self.assertEqual(code, 3)
+
+    def test_other_line_ends_are_removed_too(self):
+        _, err = self.round_trip("abcdefgh", stdin="abc\u2028def\x0bgh")
+        self.assertIn("2 line-break characters were removed", err)
+
+    def test_nul_is_refused(self):
+        code, _, err = self.run_tool("--save", "rt", "API_KEY", "--stdin", stdin="abc\x00def")
+        self.assertEqual(code, 2, err)
+        self.assertFalse(os.path.exists(os.path.join(self.vault, "rt", "key.env")))
+
+    def test_project_file_round_trip(self):
+        value = 'pass with spaces #1 {"a": "b"}'
+        env = self.write("app.env", "OTHER=1\n")
+        code, _, err = self.run_tool("--save", "--file", env, "API_KEY", "--stdin", stdin=value)
+        self.assertEqual(code, 0, err)
+        expected = self.write("expected.txt", value)
+        check = ("import os,sys; print('same' if os.environ['API_KEY'] == "
+                 "open(sys.argv[1], encoding='utf-8').read() else 'diff')")
+        code, out, err = self.run_tool("-f", env, "-a", "API_KEY", "--",
+                                       sys.executable, "-c", check, expected)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.strip(), "same")
+
     def test_value_that_cannot_read_back_is_refused(self):
         code, _, err = self.run_tool("--save", "rt", "API_KEY", "--stdin",
                                      stdin="'a' #b\"")

@@ -533,7 +533,8 @@ def stored_form(value):
     candidates = [value] + ["%s%s%s" % (q, value, q) for q in ("'", '"') if q not in value]
     for c in candidates:
         m = LINE.match("X=" + c)
-        if m is not None and parse_value(m.group(2)) == value:
+        if (m is not None and parse_value(m.group(2)) == value
+                and len(("X=" + c).splitlines()) == 1 and "\x00" not in c):
             return c
     return None
 
@@ -577,12 +578,12 @@ def write_key(path, name, value, note, overwrite, new_file_mode=0o600):
             if (lambda m: m is not None and m.group(1) == name)(LINE.match(line))]
     stored = stored_form(value)
     if stored is None:
-        return error(t("this value cannot be written as NAME=value so that it reads back the "
-                       "same (it holds both quote kinds and a ' #' or matching quotes at both "
-                       "ends); encode it first, e.g. base64.",
+        return error(t("this value cannot be written as NAME=value so that it reads back "
+                       "the same (its quotes and # would be misread); encode it first, "
+                       "e.g. base64.",
                        "bu değer NAME=value olarak aynen geri okunacak biçimde yazılamıyor "
-                       "(hem tek hem çift tırnak ve ' #' ya da iki ucunda aynı tırnak var); "
-                       "önce örneğin base64 ile çevir.") + unchanged), False
+                       "(içindeki tırnaklar ve # yanlış okunur); önce örneğin base64 ile "
+                       "çevir.") + unchanged), False
     replaced = False
     if hits:
         old = parse_value(LINE.match(lines[hits[-1]]).group(2))
@@ -695,9 +696,11 @@ def save(args):
     value = raw.strip()
     # a key copied from a wrapped page can carry line breaks; a line break cannot stay
     # inside NAME=value, so it is removed (spaces and tabs are part of the value and kept)
-    breaks = value.count("\r") + value.count("\n")
+    # every character the file reader treats as a line end (\r, \n, \u2028, \x0b, ...)
+    joined = "".join(value.splitlines())
+    breaks = len(value) - len(joined)
     if breaks:
-        value = value.replace("\r", "").replace("\n", "")
+        value = joined
         print(t("warning: %d line-break characters were removed from the value",
                 "uyarı: değerin içinden %d satır sonu karakteri atıldı") % breaks,
               file=sys.stderr)
@@ -705,6 +708,11 @@ def save(args):
         return error(t("the clipboard is empty, copy the key first",
                        "pano boş, önce anahtarı kopyala") if not use_stdin else
                      t("nothing came on standard input", "standart girdiden bir şey gelmedi"))
+    if "\x00" in value:
+        return error(t("the value contains a NUL character; it cannot be stored as text "
+                       "(encode it first, e.g. base64)",
+                       "değerde NUL karakteri var; metin olarak saklanamaz "
+                       "(önce örneğin base64 ile çevir)"))
     if target is not None:
         code, changed = write_key(path, name, value, note, overwrite)
         note_line = git_note(path) if changed else None
