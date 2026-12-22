@@ -766,5 +766,94 @@ class SaveKeepsValue(Base):
         self.assertFalse(os.path.exists(os.path.join(self.vault, "rt", "key.env")))
 
 
+FAKE_PEM = ("-----BEGIN PRIVATE KEY-----\n"
+            + "".join("MIIEfake%02dTESTONLYabcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ\n" % i
+                      for i in range(3))
+            + "-----END PRIVATE KEY-----\n")
+FAKE_SA = {"type": "service_account", "project_id": "demo-project",
+           "private_key_id": "0123456789abcdef0123456789abcdef01234567",
+           "private_key": FAKE_PEM, "client_email": "demo@demo-project.iam.example.com"}
+
+
+class JsonKeyFile(Base):
+    """A whole JSON document (e.g. a service-account key) in a file is one value (issue #2)."""
+
+    def setUp(self):
+        super().setUp()
+        self.folder = os.path.join(self.vault, "google")
+        os.makedirs(self.folder)
+        self.sa = os.path.join(self.folder, "service-account.json")
+        with open(self.sa, "w", encoding="utf-8") as f:
+            json.dump(FAKE_SA, f, indent=2)
+        self.expected = self.write("expected.json", json.dumps(FAKE_SA))
+
+    def child(self, code):
+        return [sys.executable, "-c", "import json,os,sys; v=os.environ[sys.argv[1]]; " + code]
+
+    def assert_no_pem(self, text):
+        for line in FAKE_PEM.splitlines()[1:-1]:
+            self.assertNotIn(line[:20], text)
+
+    def test_given_as_one_value(self):
+        check = self.child("print('same' if json.loads(v) == json.load(open(sys.argv[2])) "
+                           "else 'diff')")
+        for source in (["-k", "google"], ["-f", self.sa]):
+            code, out, err = self.run_tool(*source, "-a", "SERVICE_ACCOUNT_JSON", "--",
+                                           *check, "SERVICE_ACCOUNT_JSON", self.expected)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out.strip(), "same")
+            self.assertNotIn("skipped", err)
+        _, out, _ = self.run_tool("-k", "google", "--list")
+        self.assertIn("SERVICE_ACCOUNT_JSON", out)
+        self.assertNotIn("demo-project", out)
+
+    def test_renamed_with_target(self):
+        check = self.child("print(json.loads(v)['type'])")
+        code, out, err = self.run_tool("-k", "google", "-a", "GOOGLE_SA", "--", *check, "GOOGLE_SA")
+        self.assertEqual(code, 0, err)
+
+    def test_printed_value_is_masked(self):
+        for code_text in ("print(v)", "print(json.loads(v))", "print(json.loads(v)['private_key'])",
+                          "print(repr(json.loads(v)['private_key']))",
+                          "print(json.dumps(json.loads(v), indent=2))"):
+            code, out, err = self.run_tool("-k", "google", "-a", "SA", "--",
+                                           *self.child(code_text), "SA")
+            self.assertEqual(code, 0, err)
+            self.assertIn("***SA***", out, code_text)
+            self.assert_no_pem(out + err)
+
+    def test_name_from_key_file_wins(self):
+        with open(os.path.join(self.folder, "key.env"), "w", encoding="utf-8") as f:
+            f.write("GEMINI_API_KEY=%s\n" % FAKE)
+        expected = self.write("expected.txt", FAKE)
+        check = self.child("print('same' if v == open(sys.argv[2]).read() else 'diff')")
+        code, out, err = self.run_tool("-k", "google", "-a", "GEMINI_API_KEY", "--",
+                                       *check, "GEMINI_API_KEY", expected)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.strip(), "same")
+
+    def test_other_multi_line_files_are_still_skipped(self):
+        for name, text in (("notes.txt", "first line\nsecond line\n"),
+                           ("broken.json", '{"a": 1,\n "b": }\n'),
+                           ("dash.env", "MY-KEY=1\nOTHER-KEY=2\n")):
+            path = self.write(name, text)
+            _, out, err = self.run_tool("-f", path, "--", sys.executable, "-c", "pass")
+            self.assertIn("is not a single line, skipped", err, name)
+        self.assertIn("a name contains a dash", err)
+
+    def test_save_pretty_json_from_stdin(self):
+        pretty = json.dumps(FAKE_SA, indent=2)
+        code, out, err = self.run_tool("--save", "g2", "SA_JSON", "--stdin", stdin=pretty + "\n")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("warning", err)
+        self.assert_no_pem(out + err)
+        check = self.child("print('same' if json.loads(v) == json.load(open(sys.argv[2])) "
+                           "else 'diff')")
+        code, out, err = self.run_tool("-k", "g2", "-a", "SA_JSON", "--",
+                                       *check, "SA_JSON", self.expected)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.strip(), "same")
+
+
 if __name__ == "__main__":
     unittest.main()

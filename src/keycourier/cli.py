@@ -22,11 +22,20 @@ OPTIONS
                Give the file's NAME to the program as TARGET (when the program
                expects a different name, e.g. -a GOOGLE_API_KEY=GEMINI_API_KEY).
                For a single-value file (no NAME=value lines, e.g. a .key file)
-               this is the name the program sees; otherwise the name is derived
-               from the file name (openrouter.key -> OPENROUTER_KEY).
+               this is the name the program sees, unless a NAME=value line
+               defines it; otherwise the name is derived from the file name
+               (openrouter.key -> OPENROUTER_KEY).
   -s NAME      Shortcut for the project's .secrets/NAME.env.
   --override   Also replace names already set in the environment (default: keep).
   --list       Print names and comment lines WITHOUT values.
+
+JSON KEY FILES
+  A file that is one whole JSON document (e.g. a Google service-account key,
+  service-account.json -> SERVICE_ACCOUNT_JSON) is one value: the program gets
+  the JSON text in one variable. Its text fields (the private key...) are masked
+  too. Tools that want a file PATH (GOOGLE_APPLICATION_CREDENTIALS) do not take
+  this; the program must load the JSON from the variable (e.g. Python
+  Credentials.from_service_account_info(json.loads(os.environ[NAME]))).
 
 SAVING A KEY
   keycourier --save SERVICE NAME ["what it is for"]
@@ -89,6 +98,7 @@ TURKISH
 """
 import difflib
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -352,23 +362,38 @@ def parse_value(value):
     return value
 
 
-def read_file(path, single_name=None):
-    """(values, comments, warning). values: {name: value}. Values are never printed."""
+def json_text(text):
+    """text as one-line JSON when the whole of it is a JSON object or array, else None."""
+    text = text.strip()
+    if not text.startswith(("{", "[")):
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    return json.dumps(data, ensure_ascii=False) if isinstance(data, (dict, list)) else None
+
+
+def read_file(path):
+    """(values, comments, warning, single). values: {name: value}. Values are never printed.
+    A file without NAME=value lines that holds one value (one line, or a whole JSON
+    document such as a service-account key) gives it under a name made from the file
+    name, and single is True."""
     try:
         with open(path, "rb") as f:
             raw = f.read()
     except OSError as e:
-        return {}, [], "could not be read (%s)" % e.strerror
+        return {}, [], "could not be read (%s)" % e.strerror, False
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         # UTF-16 with a byte order mark: what Windows PowerShell 5 writes with `>` or Out-File
         try:
             raw = raw.decode("utf-16").encode("utf-8")
         except UnicodeDecodeError:
-            return {}, [], "looks like UTF-16 but could not be decoded, skipped"
+            return {}, [], "looks like UTF-16 but could not be decoded, skipped", False
     if raw.startswith(b"\x00GITCRYPT") or raw.lstrip()[:8] in (b"U2FsdGVk", b"Salted__"):
-        return {}, [], "is still encrypted (not decrypted), skipped"
+        return {}, [], "is still encrypted (not decrypted), skipped", False
     if b"\x00" in raw[:4096]:
-        return {}, [], "is not text (binary file), skipped"
+        return {}, [], "is not text (binary file), skipped", False
     text = raw.decode("utf-8-sig", "replace")
     values, comments, others = {}, [], []
     for line in text.splitlines():
@@ -385,16 +410,19 @@ def read_file(path, single_name=None):
         values[name] = parse_value(value)
     if not values:
         content = [s for s in others if s.strip()]
+        whole = json_text(text) if len(content) > 1 else None
         if len(content) == 1:
-            values[single_name or name_from_file(path)] = content[0].strip()
+            return {name_from_file(path): content[0].strip()}, comments, None, True
+        elif whole is not None:
+            return {name_from_file(path): whole}, comments, None, True
         elif content:
             hint = ""
             if any(re.match(r"^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_-]*-[A-Za-z0-9_-]*\s*=", s) for s in content):
                 hint = " (a name contains a dash; names may only use letters, digits and underscore: NAME_TWO=...)"
             elif any(re.match(r"^\s*[A-Za-z_][\w-]*\s*:", s) for s in content):
                 hint = " (NAME: value is not read; write NAME=value)"
-            return {}, comments, "is not in NAME=value form and is not a single line, skipped" + hint
-    return values, comments, None
+            return {}, comments, "is not in NAME=value form and is not a single line, skipped" + hint, False
+    return values, comments, None, False
 
 
 def clean_comment(line, known):
@@ -405,9 +433,32 @@ def clean_comment(line, known):
     return LONG_TOKEN.sub("***", line)
 
 
+def json_fragments(value):
+    """Text fields of a JSON value as a program may print them after parsing it: as they
+    are, escaped (JSON or Python repr style) and line by line (a PEM key)."""
+    if not value.startswith(("{", "[")):
+        return []
+    try:
+        data = json.loads(value)
+    except ValueError:
+        return []
+    found, todo = [], [data]
+    while todo:
+        item = todo.pop()
+        if isinstance(item, dict):
+            todo.extend(item.values())
+        elif isinstance(item, list):
+            todo.extend(item)
+        elif isinstance(item, str):
+            found += [item, json.dumps(item, ensure_ascii=False)[1:-1], repr(item)[1:-1]]
+            found += [line.strip() for line in item.splitlines()]
+    return [f for f in found if len(f) >= MIN_MASK_LEN]
+
+
 def masker(values):
-    pairs = sorted(((v, k) for k, v in values.items() if len(v) >= MIN_MASK_LEN),
-                   key=lambda x: -len(x[0]))
+    pairs = [(v, k) for k, v in values.items() if len(v) >= MIN_MASK_LEN]
+    pairs += [(f, k) for k, v in values.items() for f in json_fragments(v)]
+    pairs = sorted(pairs, key=lambda x: -len(x[0]))
     if not pairs:
         return lambda b: b
     pattern = re.compile(b"|".join(re.escape(v.encode()) for v, _ in pairs))
@@ -699,7 +750,10 @@ def save(args):
     # every character the file reader treats as a line end (\r, \n, \u2028, \x0b, ...)
     joined = "".join(value.splitlines())
     breaks = len(value) - len(joined)
-    if breaks:
+    whole = json_text(value) if breaks else None
+    if whole is not None:
+        value = whole
+    elif breaks:
         value = joined
         print(t("warning: %d line-break characters were removed from the value",
                 "uyarı: değerin içinden %d satır sonu karakteri atıldı") % breaks,
@@ -824,8 +878,13 @@ def main(argv=None):
         paths = auto_find([])
 
     values, source, infos = {}, {}, []
-    for path in paths:
-        found, comments, warning = read_file(path, single_name)
+    read = [(path,) + read_file(path) for path in paths]
+    # the one name asked for renames a single-value file (.key, .json) only when no
+    # NAME=value line defines it, so a key.env next to such a file is not overridden
+    if single_name and not any(single_name in r[1] for r in read if not r[4]):
+        read = [(p, {single_name: v for v in found.values()} if single else found, c, w, single)
+                for p, found, c, w, single in read]
+    for path, found, comments, warning, _ in read:
         infos.append((path, found, comments, warning))
         for k, v in found.items():
             values[k] = v

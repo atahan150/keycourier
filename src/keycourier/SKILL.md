@@ -29,6 +29,11 @@ through `keycourier`. Example files that hold no real values (`.env.example`,
    `-a EXPECTED_NAME=NAME_IN_FILE`.
 3. In the output a value shows up as `***NAME***`. That means it worked; do not
    try to reveal it.
+4. A JSON key file (e.g. a Google service account, `service-account.json`) is
+   one value named after the file (`SERVICE_ACCOUNT_JSON`; rename it with
+   `-a NAME=SERVICE_ACCOUNT_JSON`). The program gets the JSON text, not a path:
+   `GOOGLE_APPLICATION_CREDENTIALS` will not work with it; load it from the
+   variable instead (Python: `Credentials.from_service_account_info(json.loads(os.environ["NAME"]))`).
 
 ## Rules
 

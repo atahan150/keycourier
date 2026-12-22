@@ -60,6 +60,14 @@ keycourier -k openai -a OPENAI_API_KEY -- python script.py
 The value is read from the clipboard so it never has to be pasted into a chat
 or typed on a command line. Use `--stdin` to pipe it in instead.
 
+A JSON key file, such as a Google service-account key, can be put in a service
+folder as it is. It is given as one value named after the file
+(`service-account.json` -> `SERVICE_ACCOUNT_JSON`), and its fields (the private
+key...) are masked in the output too. The program receives the JSON text, not a
+file path, so load it from the variable (in Python:
+`Credentials.from_service_account_info(json.loads(os.environ["SERVICE_ACCOUNT_JSON"]))`);
+`GOOGLE_APPLICATION_CREDENTIALS` expects a path and will not work with it.
+
 To add a key to a project's own file instead of the vault:
 
 ```sh

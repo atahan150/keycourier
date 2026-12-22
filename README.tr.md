@@ -58,6 +58,14 @@ anahtarla -k openai -a OPENAI_API_KEY -- python betik.py
 Anahtar panodan okunur, sohbete yapıştırmanız ya da komut satırına yazmanız
 gerekmez.
 
+Google servis hesabı anahtarı gibi bir JSON anahtar dosyasını servis klasörüne
+olduğu gibi koyabilirsiniz. Dosya adından gelen tek bir değer olarak verilir
+(`service-account.json` -> `SERVICE_ACCOUNT_JSON`); içindeki alanlar (özel
+anahtar...) da çıktıda gizlenir. Program dosya yolu değil JSON metnini alır, bu
+yüzden değişkenden okunmalıdır (Python'da
+`Credentials.from_service_account_info(json.loads(os.environ["SERVICE_ACCOUNT_JSON"]))`);
+dosya yolu bekleyen `GOOGLE_APPLICATION_CREDENTIALS` bununla çalışmaz.
+
 Anahtarı kasa yerine bir projenin kendi dosyasına eklemek için:
 
 ```sh
