@@ -526,6 +526,18 @@ def git_note(path):
              "dosyayı .gitignore'a ekle ya da şifreleme kur.") % state
 
 
+def stored_form(value):
+    """How value is written after NAME= so that reading it back gives value again: as it is
+    when that works, else in quotes (only when needed, since some tools keep quotes).
+    None when no form reads back the same."""
+    candidates = [value] + ["%s%s%s" % (q, value, q) for q in ("'", '"') if q not in value]
+    for c in candidates:
+        m = LINE.match("X=" + c)
+        if m is not None and parse_value(m.group(2)) == value:
+            return c
+    return None
+
+
 def write_key(path, name, value, note, overwrite, new_file_mode=0o600):
     """Add or (with overwrite) replace NAME in path, leaving every other line as it is.
     Returns (exit code, changed)."""
@@ -563,6 +575,14 @@ def write_key(path, name, value, note, overwrite, new_file_mode=0o600):
         lines.pop()
     hits = [i for i, line in enumerate(lines)
             if (lambda m: m is not None and m.group(1) == name)(LINE.match(line))]
+    stored = stored_form(value)
+    if stored is None:
+        return error(t("this value cannot be written as NAME=value so that it reads back the "
+                       "same (it holds both quote kinds and a ' #' or matching quotes at both "
+                       "ends); encode it first, e.g. base64.",
+                       "bu değer NAME=value olarak aynen geri okunacak biçimde yazılamıyor "
+                       "(hem tek hem çift tırnak ve ' #' ya da iki ucunda aynı tırnak var); "
+                       "önce örneğin base64 ile çevir.") + unchanged), False
     replaced = False
     if hits:
         old = parse_value(LINE.match(lines[hits[-1]]).group(2))
@@ -581,7 +601,7 @@ def write_key(path, name, value, note, overwrite, new_file_mode=0o600):
                              " Değiştirmek için --uzerine-yaz ile tekrar çalıştır."), 3), False
         first = lines[hits[0]]
         prefix = re.match(r"^(\s*(?:export\s+)?)", first).group(1)
-        lines[hits[0]] = "%s%s=%s" % (prefix, name, value)
+        lines[hits[0]] = "%s%s=%s" % (prefix, name, stored)
         for i in reversed(hits[1:]):
             del lines[i]
         if note and ("# " + note) not in lines:
@@ -590,7 +610,7 @@ def write_key(path, name, value, note, overwrite, new_file_mode=0o600):
     else:
         if note and ("# " + note) not in lines:
             lines.append("# " + note)
-        lines.append("%s=%s" % (name, value))
+        lines.append("%s=%s" % (name, stored))
     folder = os.path.dirname(path)
     fd, tmp = tempfile.mkstemp(prefix=".keycourier-", dir=folder)
     try:
@@ -672,7 +692,15 @@ def save(args):
                        "use --stdin instead",
                        "pano okunamadı (Linux'ta wl-paste, xclip ya da xsel gerekir); "
                        "yerine --stdin kullanabilirsin"))
-    value = "".join(raw.split())
+    value = raw.strip()
+    # a key copied from a wrapped page can carry line breaks; a line break cannot stay
+    # inside NAME=value, so it is removed (spaces and tabs are part of the value and kept)
+    breaks = value.count("\r") + value.count("\n")
+    if breaks:
+        value = value.replace("\r", "").replace("\n", "")
+        print(t("warning: %d line-break characters were removed from the value",
+                "uyarı: değerin içinden %d satır sonu karakteri atıldı") % breaks,
+              file=sys.stderr)
     if not value:
         return error(t("the clipboard is empty, copy the key first",
                        "pano boş, önce anahtarı kopyala") if not use_stdin else

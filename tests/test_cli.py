@@ -688,5 +688,50 @@ class Setup(Base):
             self.assertEqual(a.read(), b.read())
 
 
+class SaveKeepsValue(Base):
+    """A saved value must come back to the program exactly as it was given (issue #1)."""
+
+    def round_trip(self, value, stdin=None, service="rt"):
+        code, out, err = self.run_tool("--save", service, "API_KEY", "--stdin",
+                                       stdin=value if stdin is None else stdin)
+        self.assertEqual(code, 0, err)
+        expected = self.write("expected.txt", value)
+        check = ("import os,sys; v=os.environ['API_KEY']; "
+                 "print('same' if v == open(sys.argv[1], encoding='utf-8', newline='').read() "
+                 "else 'diff %d' % len(v))")
+        code, run_out, run_err = self.run_tool("-k", service, "-a", "API_KEY", "--",
+                                               sys.executable, "-c", check, expected)
+        self.assertEqual(code, 0, run_err)
+        self.assertEqual(run_out.strip(), "same")
+        return out, err
+
+    def test_json_with_pem_keeps_spaces(self):
+        pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg kqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n"
+        value = json.dumps({"type": "service_account", "private_key": pem})
+        out, err = self.round_trip(value, stdin=value + "\n")
+        self.assertNotIn("warning", err)
+        self.assertNotIn(pem[:20], out + err)
+        with open(os.path.join(self.vault, "rt", "key.env"), encoding="utf-8") as f:
+            self.assertIn("API_KEY=" + value + "\n", f.read())
+
+    def test_password_with_spaces_and_hash(self):
+        self.round_trip("my pass #1 and\tmore")
+
+    def test_value_wrapped_in_quotes(self):
+        self.round_trip('"quoted"')
+        self.round_trip("'single' and \"double\"", service="rt2")
+
+    def test_line_breaks_are_removed_with_a_warning(self):
+        out, err = self.round_trip(FAKE, stdin=FAKE[:10] + "\r\n" + FAKE[10:] + "\n")
+        self.assertIn("2 line-break characters were removed", err)
+        self.assertNotIn(FAKE, out + err)
+
+    def test_value_that_cannot_read_back_is_refused(self):
+        code, _, err = self.run_tool("--save", "rt", "API_KEY", "--stdin",
+                                     stdin="'a' #b\"")
+        self.assertEqual(code, 2, err)
+        self.assertFalse(os.path.exists(os.path.join(self.vault, "rt", "key.env")))
+
+
 if __name__ == "__main__":
     unittest.main()

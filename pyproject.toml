@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "keycourier"
-version = "1.2.0"
+version = "1.2.1"
 description = "Hand secrets to a program without the AI agent (or anyone) seeing them"
 readme = "README.md"
 license = { text = "MIT" }
