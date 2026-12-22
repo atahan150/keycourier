@@ -1,7 +1,9 @@
 name: test
 
 on:
+  # branch pushes only: a release tag points at a commit that was already tested
   push:
+    branches: ['**']
   pull_request:
 
 permissions:
