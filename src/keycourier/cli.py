@@ -22,9 +22,9 @@ OPTIONS
                Give the file's NAME to the program as TARGET (when the program
                expects a different name, e.g. -a GOOGLE_API_KEY=GEMINI_API_KEY).
                For a single-value file (no NAME=value lines, e.g. a .key file)
-               this is the name the program sees, unless a NAME=value line
-               defines it; otherwise the name is derived from the file name
-               (openrouter.key -> OPENROUTER_KEY).
+               this is the name the program sees, when it is the only such file
+               and no file already has that name; otherwise the name is derived
+               from the file name (openrouter.key -> OPENROUTER_KEY).
   -s NAME      Shortcut for the project's .secrets/NAME.env.
   --override   Also replace names already set in the environment (default: keep).
   --list       Print names and comment lines WITHOUT values.
@@ -371,7 +371,13 @@ def json_text(text):
         data = json.loads(text)
     except ValueError:
         return None
-    return json.dumps(data, ensure_ascii=False) if isinstance(data, (dict, list)) else None
+    if not isinstance(data, (dict, list)):
+        return None
+    # characters a line reader splits at stay escaped, so the value remains one line
+    text = json.dumps(data, ensure_ascii=False)
+    for ch in ("\x85", "\u2028", "\u2029"):
+        text = text.replace(ch, "\\u%04x" % ord(ch))
+    return text
 
 
 def read_file(path):
@@ -450,15 +456,16 @@ def json_fragments(value):
         elif isinstance(item, list):
             todo.extend(item)
         elif isinstance(item, str):
-            found += [item, json.dumps(item, ensure_ascii=False)[1:-1], repr(item)[1:-1]]
+            found += [item, json.dumps(item, ensure_ascii=False)[1:-1],
+                      json.dumps(item)[1:-1], repr(item)[1:-1]]
             found += [line.strip() for line in item.splitlines()]
-    return [f for f in found if len(f) >= MIN_MASK_LEN]
+    return list(dict.fromkeys(f for f in found if len(f) >= MIN_MASK_LEN))
 
 
 def masker(values):
     pairs = [(v, k) for k, v in values.items() if len(v) >= MIN_MASK_LEN]
     pairs += [(f, k) for k, v in values.items() for f in json_fragments(v)]
-    pairs = sorted(pairs, key=lambda x: -len(x[0]))
+    pairs = sorted(dict(reversed(pairs)).items(), key=lambda x: -len(x[0]))
     if not pairs:
         return lambda b: b
     pattern = re.compile(b"|".join(re.escape(v.encode()) for v, _ in pairs))
@@ -879,9 +886,11 @@ def main(argv=None):
 
     values, source, infos = {}, {}, []
     read = [(path,) + read_file(path) for path in paths]
-    # the one name asked for renames a single-value file (.key, .json) only when no
-    # NAME=value line defines it, so a key.env next to such a file is not overridden
-    if single_name and not any(single_name in r[1] for r in read if not r[4]):
+    # the one name asked for renames a single-value file (.key, .json) only when no file
+    # gives that name already and there is just one such file, so nothing is overridden
+    # silently (a key.env next to a .json, or two .json files side by side)
+    if (single_name and not any(single_name in r[1] for r in read)
+            and sum(1 for r in read if r[4]) == 1):
         read = [(p, {single_name: v for v in found.values()} if single else found, c, w, single)
                 for p, found, c, w, single in read]
     for path, found, comments, warning, _ in read:

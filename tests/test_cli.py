@@ -808,9 +808,40 @@ class JsonKeyFile(Base):
         self.assertNotIn("demo-project", out)
 
     def test_renamed_with_target(self):
-        check = self.child("print(json.loads(v)['type'])")
-        code, out, err = self.run_tool("-k", "google", "-a", "GOOGLE_SA", "--", *check, "GOOGLE_SA")
+        # the type field itself is masked in the output, so compare it inside the program
+        check = self.child("print(json.loads(v)['type'] == 'service_account')")
+        for asked, var in (("GOOGLE_SA", "GOOGLE_SA"), ("SA=SERVICE_ACCOUNT_JSON", "SA")):
+            code, out, err = self.run_tool("-k", "google", "-a", asked, "--", *check, var)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out.strip(), "True")
+
+    def test_two_json_files_are_not_mixed_up(self):
+        with open(os.path.join(self.folder, "zz-other.json"), "w", encoding="utf-8") as f:
+            json.dump({"type": "other_account", "private_key": "z" * 40}, f, indent=2)
+        check = self.child("print(json.loads(v)['type'] == 'service_account')")
+        code, out, err = self.run_tool("-k", "google", "-a", "SERVICE_ACCOUNT_JSON", "--",
+                                       *check, "SERVICE_ACCOUNT_JSON")
         self.assertEqual(code, 0, err)
+        self.assertEqual(out.strip(), "True")
+        # a new name cannot tell which file is meant: refused, names listed
+        code, _, err = self.run_tool("-k", "google", "-a", "NEW_NAME", "--", *check, "NEW_NAME")
+        self.assertEqual(code, 2)
+        self.assertIn("SERVICE_ACCOUNT_JSON", err)
+        self.assertIn("ZZ_OTHER_JSON", err)
+
+    def test_array_bom_crlf_and_non_ascii(self):
+        value = [{"password": "gizli_şifre_123456"}, "x\u2028y-line-separator"]
+        path = os.path.join(self.folder, "list.json")
+        with open(path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+            json.dump(value, f, indent=2)
+        expected = self.write("expected-list.json", json.dumps(value))
+        check = self.child("print('same' if json.loads(v) == json.load(open(sys.argv[2], "
+                           "encoding='utf-8')) else 'diff'); print(json.dumps(json.loads(v)))")
+        code, out, err = self.run_tool("-f", path, "-a", "L", "--", *check, "L", expected)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.splitlines()[0], "same")
+        self.assertNotIn("15fifre", out)
+        self.assertNotIn("line-separator", out)
 
     def test_printed_value_is_masked(self):
         for code_text in ("print(v)", "print(json.loads(v))", "print(json.loads(v)['private_key'])",
@@ -853,6 +884,23 @@ class JsonKeyFile(Base):
                                        *check, "SA_JSON", self.expected)
         self.assertEqual(code, 0, err)
         self.assertEqual(out.strip(), "same")
+        # the same JSON again (any layout) changes nothing; a different one is refused
+        code, out, _ = self.run_tool("--save", "g2", "SA_JSON", "--stdin",
+                                     stdin=json.dumps(FAKE_SA, indent=4))
+        self.assertEqual(code, 0)
+        self.assertIn("already has this value", out)
+        other = dict(FAKE_SA, project_id="other-project")
+        code, _, _ = self.run_tool("--save", "g2", "SA_JSON", "--stdin",
+                                   stdin=json.dumps(other, indent=2))
+        self.assertEqual(code, 3)
+        code, _, err = self.run_tool("--save", "g2", "SA_JSON", "--stdin", "--overwrite",
+                                     stdin=json.dumps(other, indent=2))
+        self.assertEqual(code, 0, err)
+
+    def test_save_json_with_line_separator_escape(self):
+        pretty = '{\n  "a": "x\\u2028y"\n}'
+        code, _, err = self.run_tool("--save", "g3", "J", "--stdin", stdin=pretty)
+        self.assertEqual(code, 0, err)
 
 
 if __name__ == "__main__":
